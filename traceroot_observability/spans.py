@@ -74,12 +74,20 @@ def middle_truncate(s: str, max_chars: int) -> str:
     Return s unchanged if len(s) <= max_chars.  Otherwise keep the first half
     and last half of the budget, elide the middle, and embed the original
     character count so the reader knows what was omitted.
+
+    When s is over a budget under 2 (0, 1, or negative) there is no room for a
+    head and tail, so only the marker is returned.  s[-0:] is the whole
+    string, so the tail must not be sliced when the half-budget is zero.
+    A string within the budget is still returned as is, so a budget of 1
+    passes a one-character string through; 0 is the budget that keeps nothing.
     """
-    if s is None:
+    if not s:
         return ""
     if len(s) <= max_chars:
         return s
-    half = max_chars // 2
+    half = max(max_chars, 0) // 2
+    if half == 0:
+        return f"…[{len(s)} chars elided]…"
     return f"{s[:half]}\n…[{len(s)} chars, middle elided]…\n{s[-half:]}"
 
 
