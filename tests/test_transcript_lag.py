@@ -149,7 +149,6 @@ def test_session_end_cannot_overtake_a_waiting_stop(tmp_path, monkeypatch):
     # While Stop waits for the final rows it must hold the session lock. Otherwise
     # a SessionEnd arriving in that window reads the half-written transcript,
     # emits the ask truncated and marks it emitted, and Stop then skips it.
-    import fcntl
     exp, calls = _setup(tmp_path, monkeypatch, [RECORDS[:3], RECORDS])
     probes = []
 
@@ -157,10 +156,15 @@ def test_session_end_cannot_overtake_a_waiting_stop(tmp_path, monkeypatch):
         # What a concurrent SessionEnd would hit: the lock must already be taken.
         with open(state._dir("sess-race") / ".lock", "a+") as fh:
             try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                if state.fcntl is not None:
+                    state.fcntl.flock(fh.fileno(), state.fcntl.LOCK_EX | state.fcntl.LOCK_NB)
+                    state.fcntl.flock(fh.fileno(), state.fcntl.LOCK_UN)
+                else:  # Windows
+                    fh.seek(0)
+                    state.msvcrt.locking(fh.fileno(), state.msvcrt.LK_NBLCK, 1)
+                    state.msvcrt.locking(fh.fileno(), state.msvcrt.LK_UNLCK, 1)
                 probes.append("free")
-            except BlockingIOError:
+            except (BlockingIOError, PermissionError):
                 probes.append("held")
 
     monkeypatch.setattr(emit.time, "sleep", sleep_and_probe)
