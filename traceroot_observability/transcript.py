@@ -187,7 +187,9 @@ def _meta_tool_use_id(task_id: str, subagents_dir: str) -> str | None:
         return None
 
 
-def group_turns_into_asks(turns: list, subagents_dir: str | None = None) -> list:
+def group_turns_into_asks(
+    turns: list, subagents_dir: str | None = None, *, require_owner: bool = False,
+) -> list:
     """
     Group turns into asks (a human query + its task-notification continuations).
 
@@ -196,7 +198,9 @@ def group_turns_into_asks(turns: list, subagents_dir: str | None = None) -> list
     agent-<task_id>.meta.json → toolUseId, then matched to the ask whose turns
     issued that toolUseId in a Task/Agent tool_use block.
 
-    Falls back to positional attachment (append to the ask that was open when the
+    With require_owner=True, discard unmatched notifications. Guessing by position
+    can attach a pre-install task's output to an eligible new prompt.
+    Otherwise falls back to positional attachment (append to the ask that was open when the
     notification was encountered) when subagents_dir is None, the meta.json is
     missing, or no matching ask is found.
 
@@ -247,6 +251,8 @@ def group_turns_into_asks(turns: list, subagents_dir: str | None = None) -> list
                 if tool_use_id:
                     target = tool_use_id_to_ask.get(tool_use_id)
 
+        if target is None and require_owner:
+            continue
         if target is None:
             # Positional fallback: use the ask that was open at this position
             target = fallback_ask

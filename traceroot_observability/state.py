@@ -10,6 +10,7 @@ STATE_ROOT = Path.home() / ".claude" / "state" / "traceroot"
 
 @dataclass
 class SessionState:
+    pending_submissions: list[str] = field(default_factory=list)  # destination-bound, no prompt text
     emitted_ask_keys: list = field(default_factory=list)
     git_repo: str | None = None
     git_ref: str | None = None

@@ -2,7 +2,9 @@
 
 Observability plugin for [Claude Code](https://docs.anthropic.com/en/docs/claude-code) that sends per-turn traces to [traceroot](https://traceroot.ai).
 
-Each conversation turn becomes a trace in traceroot showing the LLM call, tool invocations, token usage, and any nested sub-agents — all grouped by session.
+Tracing starts with prompts submitted while the plugin is active and configured. Closing or resuming a session skips earlier prompts. New prompts and replies can still include text quoted from earlier in the conversation.
+
+Each traced turn shows the LLM calls, tool invocations, token usage, and nested sub-agents. The plugin matches the prompt ID from Claude Code’s `UserPromptSubmit` hook to the transcript. If either ID is missing, it skips that turn.
 
 ---
 

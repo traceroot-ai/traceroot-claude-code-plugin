@@ -54,7 +54,7 @@ def _build_tracer_and_exporter():
     return tracer, exp, fake_tracer
 
 
-def test_fixture_replay_full_pipeline(tmp_path, monkeypatch):
+def test_fixture_replay_full_pipeline(tmp_path, monkeypatch, replay_submits):
     """
     End-to-end: SubagentStop snapshot + Stop emission produce a correct span tree.
     """
@@ -75,7 +75,7 @@ def test_fixture_replay_full_pipeline(tmp_path, monkeypatch):
     })
 
     # --- Step 2: SessionEnd for the main session (flushes Task-launching ask) ---
-    main_tpath = str(FIXTURES / "transcript.jsonl")
+    main_tpath = str(replay_submits(SESSION_ID, FIXTURES / "transcript.jsonl"))
     emit.handle_session_end({
         "hook_event_name": "SessionEnd",
         "session_id": SESSION_ID,
@@ -156,7 +156,7 @@ def test_fixture_replay_full_pipeline(tmp_path, monkeypatch):
         )
 
 
-def test_fixture_isMeta_rows_skipped(tmp_path, monkeypatch):
+def test_fixture_isMeta_rows_skipped(tmp_path, monkeypatch, replay_submits):
     """
     isMeta rows in the transcript must not produce extra turns or spans.
     The fixture contains one isMeta row between turns 1 and 2.
@@ -172,7 +172,7 @@ def test_fixture_isMeta_rows_skipped(tmp_path, monkeypatch):
     emit.handle_session_end({
         "hook_event_name": "SessionEnd",
         "session_id": SESSION_ID + "-meta",
-        "transcript_path": str(FIXTURES / "transcript.jsonl"),
+        "transcript_path": str(replay_submits(SESSION_ID + "-meta", FIXTURES / "transcript.jsonl")),
         "cwd": "/tmp/my-project",
     })
 
@@ -185,7 +185,7 @@ def test_fixture_isMeta_rows_skipped(tmp_path, monkeypatch):
     )
 
 
-def test_second_stop_emits_nothing_new(tmp_path, monkeypatch):
+def test_second_stop_emits_nothing_new(tmp_path, monkeypatch, replay_submits):
     """
     Calling handle_stop a second time with no new bytes must emit zero spans
     (byte-offset idempotency).
@@ -200,7 +200,7 @@ def test_second_stop_emits_nothing_new(tmp_path, monkeypatch):
     session_end_payload = {
         "hook_event_name": "SessionEnd",
         "session_id": SESSION_ID + "-idem",
-        "transcript_path": str(FIXTURES / "transcript.jsonl"),
+        "transcript_path": str(replay_submits(SESSION_ID + "-idem", FIXTURES / "transcript.jsonl")),
     }
     emit.handle_session_end(session_end_payload)
     count_after_first = len(exp.get_finished_spans())

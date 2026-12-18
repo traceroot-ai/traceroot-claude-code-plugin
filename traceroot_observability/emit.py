@@ -31,6 +31,7 @@ Ask grouping:
     - is_session_end (flush everything)
 """
 
+import hmac
 import threading
 import time
 from .config import load_config
@@ -233,9 +234,35 @@ def _is_ask_complete(ask_turns: list, is_session_end: bool) -> bool:
 # Public hook handlers
 # ---------------------------------------------------------------------------
 
+def _submission(cfg, sid, prompt_id):
+    """Only a configured UserPromptSubmit can authorize the root of an ask."""
+    if not isinstance(prompt_id, str) or not prompt_id.strip():
+        return None
+    # Bind to destination without storing the key, prompt, or a raw credential hash.
+    data = "\0".join((cfg.host_url, sid, prompt_id)).encode()
+    return hmac.digest(cfg.api_key.encode(), data, "sha256").hex()
+
+
+def handle_submit(payload: dict) -> None:
+    cfg = load_config()
+    sid = payload.get("session_id")
+    if not cfg.api_key or not sid:
+        return
+    token = _submission(cfg, sid, payload.get("prompt_id"))
+    if token is None:
+        return
+    with _state.session_lock(sid):
+        st = _state.load_state(sid)
+        if token not in st.pending_submissions:
+            st.pending_submissions.append(token)
+            _state.save_state(sid, st)
+
+
 def dispatch(payload: dict) -> None:
     event = payload.get("hook_event_name")
-    if event == "Stop":
+    if event == "UserPromptSubmit":
+        handle_submit(payload)
+    elif event == "Stop":
         handle_stop(payload)
     elif event == "SubagentStop":
         handle_subagent_stop(payload)
@@ -260,9 +287,12 @@ def handle_stop(payload: dict, is_session_end: bool = False) -> None:
 
     with _state.session_lock(session_id):
         st = _state.load_state(session_id)
+        pending = set(st.pending_submissions)
+        if not pending:
+            return  # no new authorized prompts, including SessionEnd on a pre-install session
         records = _read_settled(tpath, payload)
         turns = _t.assemble_turns(records)
-        asks = _t.group_turns_into_asks(turns, subagents_dir)
+        asks = _t.group_turns_into_asks(turns, subagents_dir, require_owner=True)
         git = _resolve_git(payload, st)
 
         # Determine which asks to emit using key-based tracking (out-of-order safe)
@@ -270,13 +300,19 @@ def handle_stop(payload: dict, is_session_end: bool = False) -> None:
         to_emit = []
         newly_emitted_keys = []
         for ask in asks:
+            token = _submission(cfg, session_id, ask[0].user_msg.get("promptId"))
+            if token is None or token not in pending:
+                continue
             key = _ask_key(ask)
             if key in emitted:
+                pending.discard(token)
                 continue
             if _is_ask_complete(ask, is_session_end):
+                pending.discard(token)
                 to_emit.append(ask)
                 newly_emitted_keys.append(key)
 
+        st.pending_submissions = sorted(pending)
         st.emitted_ask_keys = sorted(emitted | set(newly_emitted_keys))
         _state.save_state(session_id, st)
 

@@ -6,7 +6,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from traceroot_observability import emit, state, spans
 
 
-def test_handle_stop_emits_one_trace_per_turn(tmp_path, monkeypatch):
+def test_handle_stop_emits_one_trace_per_turn(tmp_path, monkeypatch, replay_submits):
     monkeypatch.setattr(state, "STATE_ROOT", tmp_path)
     monkeypatch.setenv("TRACEROOT_API_KEY", "test-key")
     # transcript with one complete turn
@@ -23,6 +23,7 @@ def test_handle_stop_emits_one_trace_per_turn(tmp_path, monkeypatch):
         return prov.get_tracer("traceroot.claude-code"), (lambda: None)
     monkeypatch.setattr(emit, "_tracer", fake_tracer)
     monkeypatch.setattr(emit, "_resolve_git", lambda payload, st: ("o/r", "abc"))
+    replay_submits("sess", tpath)
     emit.handle_stop({"hook_event_name": "Stop", "session_id": "sess",
                       "transcript_path": str(tpath)})
     kinds = sorted({s.attributes.get(spans.OI["KIND"]) for s in exp.get_finished_spans()})

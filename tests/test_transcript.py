@@ -141,7 +141,7 @@ def test_bookkeeping_rows_with_a_role_are_ignored():
 
 # --- Bug A regression test ---
 
-def test_cross_read_turn_split_regression(tmp_path, monkeypatch):
+def test_cross_read_turn_split_regression(tmp_path, monkeypatch, replay_submits):
     """
     Bug A regression: the byte-offset tailer could read a USER message in one Stop
     and the ASSISTANT reply in the next, dropping the turn forever (offset advanced
@@ -190,6 +190,7 @@ def test_cross_read_turn_split_regression(tmp_path, monkeypatch):
     monkeypatch.setattr(emit, "_tracer", fake_tracer)
     monkeypatch.setattr(emit, "_resolve_git", lambda payload, st: ("", ""))
 
+    replay_submits("sess-cross", tpath)
     # First Stop: 2 complete turns, 3rd (user-only) dropped by assemble_turns
     emit.handle_stop({"hook_event_name": "Stop", "session_id": "sess-cross",
                       "transcript_path": str(tpath)})

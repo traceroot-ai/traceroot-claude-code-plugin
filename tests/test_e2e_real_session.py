@@ -95,7 +95,7 @@ def _reconstruct_on_disk(tmp_path: Path) -> Path:
 # The regression test
 # ---------------------------------------------------------------------------
 
-def test_e2e_real_session_428ddacf(tmp_path, monkeypatch):
+def test_e2e_real_session_428ddacf(tmp_path, monkeypatch, replay_submits):
     """
     Full pipeline replay of the real 428ddacf session.
 
@@ -112,6 +112,7 @@ def test_e2e_real_session_428ddacf(tmp_path, monkeypatch):
     # Reconstruct on-disk layout; transcript_path drives disk resolution
     main_transcript = _reconstruct_on_disk(tmp_path)
 
+    replay_submits(SESSION, main_transcript)
     emit.handle_stop({
         "hook_event_name": "Stop",
         "session_id": SESSION,

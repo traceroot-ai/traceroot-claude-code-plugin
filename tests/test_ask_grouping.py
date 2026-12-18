@@ -175,7 +175,7 @@ def test_emit_ask_groups_query_and_subagent_turns():
 # 3. test_handle_stop_emits_complete_asks_only
 # ---------------------------------------------------------------------------
 
-def test_handle_stop_emits_complete_asks_only(tmp_path, monkeypatch):
+def test_handle_stop_emits_complete_asks_only(tmp_path, monkeypatch, replay_submits):
     """
     A human turn that launches a sub-agent but the notification hasn't arrived yet
     → handle_stop must NOT emit that ask.
@@ -224,6 +224,11 @@ def test_handle_stop_emits_complete_asks_only(tmp_path, monkeypatch):
     monkeypatch.setattr(emit, "_resolve_git", lambda payload, st: ("", ""))
 
     sid = "sess-pending"
+
+    replay_submits(sid, tpath)
+    subdir = tmp_path / sid / "subagents"
+    subdir.mkdir()
+    (subdir / "agent-tu-pending.meta.json").write_text(json.dumps({"toolUseId": "tu-pending"}))
 
     # First Stop: ask-0 (plain) is complete, ask-1 (pending task) is NOT
     emit.handle_stop({"hook_event_name": "Stop", "session_id": sid,
@@ -317,7 +322,7 @@ def test_interleaved_id_match(tmp_path):
 # 5. test_out_of_order_emission
 # ---------------------------------------------------------------------------
 
-def test_out_of_order_emission(tmp_path, monkeypatch):
+def test_out_of_order_emission(tmp_path, monkeypatch, replay_submits):
     """
     Q1 launches a sub-agent (pending) → Q2 has no sub-agent (complete immediately).
     After first Stop: Q2 emits even though Q1 is still pending (out-of-order safe).
@@ -369,6 +374,7 @@ def test_out_of_order_emission(tmp_path, monkeypatch):
 
     sid = "sess-ooo"
 
+    replay_submits(sid, tpath)
     # First Stop: Q1 is pending, Q2 is complete — Q2 should emit (not Q1)
     emit.handle_stop({"hook_event_name": "Stop", "session_id": sid,
                       "transcript_path": str(tpath)})
@@ -418,7 +424,7 @@ def test_out_of_order_emission(tmp_path, monkeypatch):
     assert len(set(st2.emitted_ask_keys)) == 2, "Keys must be unique (no duplicates)"
 
 
-def test_handle_stop_emits_foreground_subagent_ask(tmp_path, monkeypatch):
+def test_handle_stop_emits_foreground_subagent_ask(tmp_path, monkeypatch, replay_submits):
     """A foreground Task/Agent returns its result inline and never sends a
     <task-notification>, so its ask must emit at Stop, not wait for SessionEnd."""
     from pathlib import Path
@@ -434,6 +440,7 @@ def test_handle_stop_emits_foreground_subagent_ask(tmp_path, monkeypatch):
 
     # simple-session: turn 1 is plain, turn 2 runs a foreground Task (status=completed).
     tpath = Path(__file__).parent / "fixtures" / "simple-session" / "transcript.jsonl"
+    tpath = replay_submits("sess-fg", tpath)
     emit.handle_stop({"hook_event_name": "Stop", "session_id": "sess-fg",
                       "transcript_path": str(tpath)})
 
@@ -442,7 +449,7 @@ def test_handle_stop_emits_foreground_subagent_ask(tmp_path, monkeypatch):
     assert len(agent_spans) == 2, f"expected both asks at Stop, got {len(agent_spans)}"
 
 
-def test_handle_stop_holds_subagent_with_no_result_row(tmp_path, monkeypatch):
+def test_handle_stop_holds_subagent_with_no_result_row(tmp_path, monkeypatch, replay_submits):
     """A Task/Agent call whose tool_result row is not in the transcript yet is
     unclassified: it may be a background launch, so the ask stays pending at
     Stop and is flushed at SessionEnd."""
@@ -469,6 +476,7 @@ def test_handle_stop_holds_subagent_with_no_result_row(tmp_path, monkeypatch):
     monkeypatch.setattr(emit, "_tracer", fake_tracer)
     monkeypatch.setattr(emit, "_resolve_git", lambda payload, st: ("", ""))
 
+    replay_submits("sess-noresult", tpath)
     payload = {"session_id": "sess-noresult", "transcript_path": str(tpath)}
     emit.handle_stop({**payload, "hook_event_name": "Stop"})
     assert not exp.get_finished_spans(), "unclassified launch must not emit at Stop"

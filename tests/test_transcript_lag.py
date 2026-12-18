@@ -12,7 +12,7 @@ from traceroot_observability import emit, spans, state
 
 
 def _user(text, ts):
-    return {"type": "user", "timestamp": ts, "message": {"role": "user", "content": text}}
+    return {"type": "user", "promptId": ts, "timestamp": ts, "message": {"role": "user", "content": text}}
 
 
 def _assistant(rid, ts, *blocks):
@@ -66,6 +66,8 @@ def _stop(tmp_path, sid, last_assistant_message=None):
                "transcript_path": str(tmp_path / "t.jsonl")}
     if last_assistant_message is not None:
         payload["last_assistant_message"] = last_assistant_message
+    for pid in ("2026-06-21T00:00:00Z", "2026-06-22T00:00:00Z"):
+        emit.handle_submit({"session_id": sid, "prompt_id": pid})
     emit.handle_stop(payload)
 
 
