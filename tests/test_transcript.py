@@ -240,3 +240,28 @@ def test_awaits_notification_shapes():
     assert not aw({}, answer)
     # A failed launch never sends a notification.
     assert not aw({"toolUseResult": "Error: no such agent"}, {**launch, "is_error": True})
+
+
+def _text_row(role, text, **kw):
+    return {"type": role, "message": {"role": role, "content": text}, **kw}
+
+
+def test_compaction_summary_does_not_split_a_turn():
+    """Auto-compaction mid-turn: the reply after the summary still answers the real prompt."""
+    recs = [
+        _text_row("user", "refactor it"),
+        _text_row("assistant", "starting"),
+        _text_row("user", "This session is being continued...", isCompactSummary=True),
+        _text_row("assistant", "done"),
+    ]
+    turns = transcript.assemble_turns(recs)
+    assert [t.user_msg["message"]["content"] for t in turns] == ["refactor it"]
+    assert len(turns[0].assistant_msgs) == 2
+
+
+def test_leading_compaction_summary_keeps_the_replies():
+    recs = [
+        _text_row("user", "summary", isCompactSummary=True),
+        _text_row("assistant", "carrying on"),
+    ]
+    assert len(transcript.assemble_turns(recs)) == 1
