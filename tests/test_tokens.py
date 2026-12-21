@@ -124,3 +124,18 @@ def test_start_and_end_timestamps():
     calls = tokens.llm_calls(msgs)
     assert calls[0].start_ts == "2026-06-22T10:00:00Z"
     assert calls[0].end_ts == "2026-06-22T10:00:05Z"
+
+
+def _row(rid, model, **kw):
+    return {"requestId": rid, "message": {"model": model, "content": [{"type": "text", "text": "x"}]}, **kw}
+
+
+def test_api_error_row_is_flagged_and_placeholders_are_dropped():
+    from traceroot_observability.tokens import llm_calls
+
+    calls = llm_calls([
+        _row("a", "<synthetic>", isApiErrorMessage=True),
+        _row("b", "<synthetic>"),
+        _row("c", "claude-sonnet-4-6"),
+    ])
+    assert [(c.model, c.api_error) for c in calls] == [("<synthetic>", True), ("claude-sonnet-4-6", False)]

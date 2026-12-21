@@ -763,3 +763,57 @@ def test_successful_tool_result_is_not_error():
     assert tool_spans[0].status.status_code != StatusCode.ERROR, (
         "A successful tool result must not produce an ERROR span"
     )
+
+
+def test_api_error_row_becomes_an_error_span_not_a_model_call():
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace import StatusCode
+    from traceroot_observability import spans, transcript
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    turn = transcript.Turn(
+        user_msg={"timestamp": "2026-01-01T00:00:00Z", "message": {"content": "hi"}},
+        assistant_msgs=[{
+            "timestamp": "2026-01-01T00:00:01Z", "requestId": "r1", "isApiErrorMessage": True,
+            "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "API Error: 529"}]},
+        }],
+    )
+    spans.build_turn_spans(provider.get_tracer("t"), turn, "s", (None, None), [], 1000)
+    by_name = {s.name: s for s in exporter.get_finished_spans()}
+    assert "<synthetic>" not in by_name
+    error = by_name["API error"]
+    assert error.status.status_code == StatusCode.ERROR
+    assert "llm.model_name" not in error.attributes
+
+
+def test_api_error_span_covers_the_request_and_the_retry_follows_it():
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from traceroot_observability import spans, transcript
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    def row(at, rid, model, **kw):
+        content = [{"type": "text", "text": "x"}]
+        return {"timestamp": at, "requestId": rid, "message": {"model": model, "content": content}, **kw}
+
+    turn = transcript.Turn(
+        user_msg={"timestamp": "2026-01-01T00:00:00Z", "message": {"content": "hi"}},
+        assistant_msgs=[
+            # An error reported under a real model name is still an error.
+            row("2026-01-01T00:00:05Z", "r1", "claude-sonnet-4-6", isApiErrorMessage=True),
+            row("2026-01-01T00:00:09Z", "r2", "claude-sonnet-4-6"),
+        ],
+    )
+    spans.build_turn_spans(provider.get_tracer("t"), turn, "s", (None, None), [], 1000)
+    by_name = {s.name: s for s in exporter.get_finished_spans()}
+    error, retry = by_name["API error"], by_name["claude-sonnet-4-6"]
+    assert error.end_time - error.start_time == 5_000_000_000
+    assert retry.start_time == error.end_time
