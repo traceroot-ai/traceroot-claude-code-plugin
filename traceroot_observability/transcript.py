@@ -98,7 +98,8 @@ def assemble_turns(records: list[dict]) -> list[Turn]:
     - isMeta rows are skipped entirely (phantom rows from slash-command/skill injection).
     - tool_result rows (user rows whose content is a list of tool_result blocks) are
       attached to the current turn's tool_results dict, keyed by tool_use_id.
-    - Each non-tool-result user row starts a new Turn.
+    - Each non-tool-result user row starts a new Turn, except a compaction summary
+      (isCompactSummary) that arrives while a turn is open: it is not a prompt.
     - Every assistant row is appended to the current turn's assistant_msgs in order.
       Claude Code writes one row per content block (thinking/text/tool_use), all
       sharing the same message.id and requestId but with different timestamps. Keeping
@@ -129,6 +130,13 @@ def assemble_turns(records: list[dict]) -> list[Turn]:
                         "is_error": bool(x.get("is_error")),
                         "awaits_notification": _awaits_notification(m, x),
                     }
+            continue
+
+        # After compacting, Claude Code writes its summary as a user row. Nobody typed
+        # it, and the assistant may carry straight on, so those rows belong to the turn
+        # already open. With none open (a transcript that starts with the summary), it
+        # still opens one so the replies are not dropped.
+        if m.get("isCompactSummary") and cur is not None:
             continue
 
         role = _role(m)
