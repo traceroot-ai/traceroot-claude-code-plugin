@@ -32,6 +32,7 @@ class LlmCall:
     tool_calls: list = field(default_factory=list)
     start_ts: str | None = None
     end_ts: str | None = None
+    api_error: bool = False  # a row Claude Code wrote itself to report a failed request
 
 
 def _text(content) -> str:
@@ -98,6 +99,7 @@ def llm_calls(assistant_msgs: list[dict]) -> list[LlmCall]:
             order.append(rid)
 
         call = by_rid[rid]
+        call.api_error = call.api_error or bool(m.get("isApiErrorMessage"))
         call.end_ts = m.get("timestamp")
 
         # Accumulate text, thinking, and tool_calls across all frames for this requestId.
@@ -133,4 +135,6 @@ def llm_calls(assistant_msgs: list[dict]) -> list[LlmCall]:
             call.completion += out - prior
             out_max[rid] = out
 
-    return [by_rid[r] for r in order]
+    # "<synthetic>" rows are written by Claude Code, not returned by a model. Keep the
+    # ones that report an API error; the rest are placeholders.
+    return [c for c in (by_rid[r] for r in order) if c.model != "<synthetic>" or c.api_error]

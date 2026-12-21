@@ -179,6 +179,31 @@ def _build_turn_spans_into(
     is_first_call = True
 
     for call in calls:
+        if call.api_error:
+            # A failed request: an error span with no model or tokens, so it is neither
+            # listed as a model nor priced. The next call keeps the same input.
+            # The span covers the failed request: previous boundary to the error row.
+            began = prev_ts_ns or _ns(call.start_ts)
+            ended = _ns(call.end_ts) or _ns(call.start_ts) or began
+            if began is not None and ended is not None and ended < began:
+                ended = began
+            span = tracer.start_span(
+                "API error",
+                start_time=began,
+                context=parent_ctx,
+                attributes={
+                    OI["KIND"]: "CHAIN",
+                    OI["SESSION"]: session_id,
+                    OI["OUTPUT"]: middle_truncate(call.text, max_chars),
+                },
+            )
+            _stamp_sdk(span)
+            span.set_status(Status(StatusCode.ERROR, middle_truncate(call.text, 200)))
+            span.end(end_time=ended)
+            prev_ts_ns = ended  # a retry starts after the error, not over it
+            last_text = call.text or last_text
+            continue
+
         # Build delta input for this LLM span.
         if is_first_call:
             # First call: input is the user message.
