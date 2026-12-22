@@ -60,6 +60,15 @@ def test_middle_truncate_keeps_head_and_tail():
 # Extra tests (beyond the brief)
 # ---------------------------------------------------------------------------
 
+def test_middle_truncate_bounded_for_zero_and_negative_max_chars():
+    s = "x" * 100
+    for max_chars in (0, 1, -4):
+        out = spans.middle_truncate(s, max_chars)
+        assert len(out) < len(s)
+        # No overlapping head/tail slices: the elided marker is all that's left.
+        assert "x" not in out
+
+
 def test_middle_truncate_records_original_length_and_elides_middle():
     """middle_truncate must embed the original length and an elision marker."""
     original = "A" * 100 + "M" * 200 + "B" * 100

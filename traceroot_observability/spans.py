@@ -80,6 +80,10 @@ def middle_truncate(s: str, max_chars: int) -> str:
     if len(s) <= max_chars:
         return s
     half = max_chars // 2
+    # half <= 0 (max_chars 0 or 1) means there's no budget left for either side:
+    # s[-0:] returns the whole string, and a negative half gives overlapping slices.
+    if half <= 0:
+        return f"…[{len(s)} chars elided]…"
     return f"{s[:half]}\n…[{len(s)} chars, middle elided]…\n{s[-half:]}"
 
 

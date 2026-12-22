@@ -16,6 +16,8 @@ class Config:
 def load_config() -> Config:
     try:
         max_chars = int(_env_opt("TRACEROOT_PLUGIN_MAX_CHARS") or "20000")
+        if max_chars < 1:
+            max_chars = 20000
     except ValueError:
         max_chars = 20000
     return Config(
