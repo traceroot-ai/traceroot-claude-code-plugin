@@ -153,6 +153,7 @@ def _build_turn_spans_into(
     calls = llm_calls(turn.assistant_msgs)
     last_text = ""
     agent_tool_ends: list = []  # async Agent/Task tool ends (sub-agent may outlive the turn)
+    llm_ends: list = []  # LLM ends, already extended over their sync tools
 
     # Delta-input tracking (only the new messages since the last call, not full history):
     #   first LLM call  → input = the user message
@@ -346,6 +347,7 @@ def _build_turn_spans_into(
         if llm_end < llm_start:
             llm_end = llm_start
         llm_span.end(end_time=llm_end)
+        llm_ends.append(llm_end)
 
         # Advance prev_ts_ns: next LLM call starts after this response + its tool RESULTS
         # (use tool_result_ends, not the sub-agent-extended tool_end).
@@ -359,7 +361,7 @@ def _build_turn_spans_into(
     # --- compute max end time of everything in this turn -------------------
     end_ns = _ns(calls[-1].end_ts) if calls else start_ns
     # agent_tool_ends: async Agent/Task spans may outlive the LLM response
-    all_candidates = [x for x in ([end_ns] + agent_tool_ends) if x is not None]
+    all_candidates = [x for x in ([end_ns] + llm_ends + agent_tool_ends) if x is not None]
     max_end_ns = max(all_candidates) if all_candidates else end_ns
 
     return last_text, max_end_ns
@@ -428,7 +430,7 @@ def build_turn_spans(
     if last_text:
         root.set_attribute(OI["OUTPUT"], middle_truncate(last_text, max_chars))
 
-    # max_end_ns already covers the last LLM call's end plus any async tool ends.
+    # max_end_ns already covers every LLM call and its sync tools, plus any async tool ends.
     root.end(end_time=max_end_ns)
 
 
