@@ -1,4 +1,7 @@
 import json
+
+import pytest
+
 from traceroot_observability import transcript
 
 
@@ -24,6 +27,28 @@ def test_malformed_json_lines_skipped(tmp_path):
     recs = transcript.read_all_records(str(f))
     assert len(recs) == 1
     assert recs[0]["type"] == "user"
+
+
+@pytest.mark.parametrize("line", [
+    "null", "42", "true", '"text"', "[1, 2]",
+    '{"type": "user", "message": "text"}',
+    '{"type": "assistant", "message": [1]}',
+    '{"type": "user", "message": null}',
+    '{"type": "user", "message": []}',
+    '{"type": "user", "message": ""}',
+])
+def test_lines_that_are_not_rows_leave_the_turn_around_them_intact(tmp_path, line):
+    """Valid JSON that is not a transcript row is skipped like malformed JSON."""
+    f = tmp_path / "t.jsonl"
+    f.write_text("\n".join([
+        _line(type="user", message={"role": "user", "content": "question"}),
+        line,
+        _line(type="assistant", message={"role": "assistant", "content": "answer"}),
+    ]))
+    turns = transcript.assemble_turns(transcript.read_all_records(str(f)))
+    assert len(turns) == 1
+    assert turns[0].user_msg["message"]["content"] == "question"
+    assert [m["message"]["content"] for m in turns[0].assistant_msgs] == ["answer"]
 
 
 # --- assemble_turns tests ---
