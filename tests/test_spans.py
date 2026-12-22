@@ -65,8 +65,20 @@ def test_middle_truncate_bounded_for_zero_and_negative_max_chars():
     for max_chars in (0, 1, -4):
         out = spans.middle_truncate(s, max_chars)
         assert len(out) < len(s)
+        # The marker itself must not exceed the budget it was asked to fit --
+        # for a budget this small, the marker's own text is the only content.
+        assert len(out) <= max(max_chars, 0)
         # No overlapping head/tail slices: the elided marker is all that's left.
         assert "x" not in out
+
+
+def test_middle_truncate_tiny_positive_budget_does_not_expand_a_short_value():
+    """A budget of 1-3 chars must not turn a 2-character value into an
+    18-character elided marker -- the opposite of what truncation is for."""
+    s = "xy"
+    for max_chars in (1, 2, 3):
+        out = spans.middle_truncate(s, max_chars)
+        assert len(out) <= max_chars
 
 
 def test_middle_truncate_records_original_length_and_elides_middle():
