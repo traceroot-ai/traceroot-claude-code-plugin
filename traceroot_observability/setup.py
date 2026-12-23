@@ -57,10 +57,19 @@ def capture_since(cfg):
         return 0
 
 
-def _retry(path, payload, attempt):
+def _resume(path, payload, attempt):
     bound = json.loads(path.with_suffix(".turn").read_text())
     if (bound["session"] != payload["session_id"] or bound["turn"] == payload["prompt_id"]
             or bound["submittedAt"] < attempt["armedAt"]):
+        return
+    if not path.with_suffix(".receipt").exists():
+        # Submit and receipt creation share the session lock. A new prompt
+        # may recover an interrupted turn, but cannot change the selected chat.
+        temp = path.with_suffix(".next")
+        _write_once(temp, {
+            "session": bound["session"], "turn": payload["prompt_id"], "submittedAt": _now(),
+        })
+        temp.replace(path.with_suffix(".turn"))
         return
     receipt = json.loads(path.with_suffix(".receipt").read_text())
     if (receipt["attempt"] != attempt["attempt"] or receipt["client"] != attempt["client"]
@@ -89,7 +98,7 @@ def bind_turn(cfg, payload):
         if attempt.get("session") and payload["session_id"] != attempt["session"]:
             return
         if path.with_suffix(".turn").exists():
-            return _retry(path, payload, attempt)
+            return _resume(path, payload, attempt)
         if not attempt.get("session") and str(payload.get("prompt", "")).strip() != "traceroot-verify-" + attempt["attempt"]:
             return
         _write_once(path.with_suffix(".turn"), {
@@ -99,7 +108,7 @@ def bind_turn(cfg, payload):
         pass  # Absent, expired, already bound or unreadable: keep normal tracing independent.
 
 
-def _check_delivery(cfg, path, attempt):
+def check_delivery(cfg, path, attempt):
     """Run only the pinned CLI, with no project environment, shell or PATH lookup."""
     command = f"traceroot plugins status --attempt {path.name}"
     manual = {"systemMessage": f"Check this trace with {command}"}
@@ -156,6 +165,6 @@ def record_delivery(cfg, session, roots):
             "attempt": attempt["attempt"], "client": attempt["client"], "session": session,
             "turn": bound["turn"], "trace": root[0], "root": root[1], "sentAt": _now(),
         })
-        return _check_delivery(cfg, path, attempt)
+        return path, attempt
     except (OSError, KeyError, ValueError, TypeError):
         pass

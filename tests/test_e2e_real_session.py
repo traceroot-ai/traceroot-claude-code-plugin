@@ -61,7 +61,7 @@ def _build_tracer_and_exporter(monkeypatch):
     tracer = prov.get_tracer("traceroot.claude-code")
 
     def fake_tracer(cfg, git):
-        return tracer, lambda: None
+        return tracer, lambda roots: True
 
     monkeypatch.setattr(emit, "_tracer", fake_tracer)
     return exp

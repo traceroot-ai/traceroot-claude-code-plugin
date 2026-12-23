@@ -20,7 +20,7 @@ def setup(tmp_path, monkeypatch):
     exp = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exp))
-    monkeypatch.setattr(emit, "_tracer", lambda *_: (provider.get_tracer("test"), lambda: None))
+    monkeypatch.setattr(emit, "_tracer", lambda *_: (provider.get_tracer("test"), lambda roots: True))
     directory = tmp_path / ".config/traceroot/session-setup"
     directory.mkdir(parents=True)
     attempt = "a" * 32
@@ -189,3 +189,67 @@ def test_turn_started_before_consent_is_never_exported(setup):
     assert export(path, user_time="2025-01-01T00:00:00Z") is None
     assert not exp.get_finished_spans()
     assert not path.with_suffix(".receipt").exists()
+
+
+@pytest.mark.parametrize("marker", [False, True])
+def test_interrupted_first_prompt_can_recover_only_in_the_selected_chat(setup, monkeypatch, marker):
+    path, _, write = setup
+    calls = verifier(path, write, monkeypatch, "verified", marker=marker)
+    select = "traceroot-verify-" + path.name
+    submit(prompt_id="interrupted", prompt=select if marker else "first")
+    submit(session_id="B", prompt_id="other", prompt=select)
+    submit(agent_id="child", prompt_id="child")
+    assert json.loads(path.with_suffix(".turn").read_text())["turn"] == "interrupted"
+    submit()
+    assert "traces/exact" in export(path)["systemMessage"]
+    submit(prompt_id="later")
+    for suffix in (".turn", ".receipt"):
+        record = json.loads(path.with_suffix(suffix).read_text())
+        assert record["session"] == "A" and record["turn"] == "new"
+    assert len(calls) == 1
+
+
+def test_failed_export_keeps_the_prompt_pending_without_verification(setup, monkeypatch):
+    path, _, write = setup
+    calls = verifier(path, write, monkeypatch, "waiting_for_turn")
+    submit()
+    with monkeypatch.context() as patch:
+        patch.setattr(emit, "_capped_flush", lambda *_: False)
+        assert export(path) is None
+    assert not path.with_suffix(".receipt").exists()
+    assert not path.with_suffix(".retry").exists()
+    assert not calls
+    assert not state.load_state("A").emitted_ask_keys
+    assert len(state.load_state("A").pending_submissions) == 1
+    export(path)
+    assert len(calls) == 1
+    assert path.with_suffix(".receipt").exists()
+    assert path.with_suffix(".retry").exists()
+    assert not state.load_state("A").pending_submissions
+
+
+@pytest.mark.parametrize("mode", ["401", "raised", "dropped", "timeout", "wrong_root", "accepted"])
+def test_sdk_flush_requires_a_positive_export_result_even_for_early_batches(mode):
+    from types import SimpleNamespace
+    from opentelemetry.sdk.trace.export import SpanExportResult
+
+    def send(spans):
+        if mode == "raised":
+            raise OSError("network")
+        return SpanExportResult.FAILURE if mode == "401" else SpanExportResult.SUCCESS
+
+    exporter = SimpleNamespace(export=send)
+    processor = SimpleNamespace(span_exporter=exporter, force_flush=lambda: mode != "timeout")
+    shutdown = []
+    sdk = SimpleNamespace(get_client=lambda: SimpleNamespace(span_processor=processor),
+                          shutdown=lambda: shutdown.append(True))
+    flush = emit._watch_exports(sdk)
+    if mode != "dropped":
+        try:
+            exporter.export([SimpleNamespace(context=SimpleNamespace(trace_id=1, span_id=2))])
+        except OSError:
+            pass  # The SDK worker catches export errors before force_flush returns.
+    root = ("0" * 31 + "1", "0" * 15 + ("9" if mode == "wrong_root" else "2"))
+    assert flush({root}) is (mode == "accepted")
+    assert exporter.export is send
+    assert shutdown == [True]

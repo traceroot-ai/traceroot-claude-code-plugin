@@ -35,7 +35,7 @@ import hmac
 import threading
 import time
 from .config import load_config
-from .setup import bind_turn, capture_since, record_delivery
+from .setup import bind_turn, capture_since, check_delivery, record_delivery
 from . import state as _state
 from . import transcript as _t
 from . import spans as _s
@@ -50,7 +50,7 @@ def _tracer(cfg, git):
     """Initialise traceroot and return (tracer, flush_fn).
 
     Called at most once per handle_stop invocation.  The flush_fn runs
-    traceroot.flush() + traceroot.shutdown() inside the capped thread.
+    the observed batch flush and shutdown inside the capped thread.
     """
     import traceroot
     from opentelemetry import trace as _trace
@@ -64,15 +64,47 @@ def _tracer(cfg, git):
     )
     tracer = _trace.get_tracer("traceroot.claude-code")
 
-    def flush():
+    return tracer, _watch_exports(traceroot)
+
+
+def _watch_exports(sdk):
+    """Observe the exporter before any batch can run. A flush can succeed on HTTP 401."""
+    from opentelemetry.sdk.trace.export import SpanExportResult
+
+    processor = sdk.get_client().span_processor
+    exporter = processor.span_exporter
+    original = exporter.export
+    accepted = set()
+    failed = False
+
+    def observe(spans):
+        nonlocal failed
         try:
-            traceroot.flush()
-            traceroot.shutdown()
+            result = original(spans)
+            if result is SpanExportResult.SUCCESS:
+                accepted.update((f"{s.context.trace_id:032x}", f"{s.context.span_id:016x}") for s in spans)
+            else:
+                failed = True
+            return result
+        except Exception:
+            failed = True
+            raise
+
+    exporter.export = observe
+
+    def flush(roots):
+        try:
+            try:
+                flushed = processor.force_flush()
+            finally:
+                sdk.shutdown()
+            return bool(roots) and not failed and flushed is not False and roots <= accepted
         except Exception:
             return False
-        return True
+        finally:
+            exporter.export = original
 
-    return tracer, flush
+    return flush
 
 
 def _resolve_git(payload, st):
@@ -105,12 +137,12 @@ def _resolve_git(payload, st):
 # Flush cap
 # ---------------------------------------------------------------------------
 
-def _capped_flush(flush):
+def _capped_flush(flush, roots):
     """Run flush() on a daemon thread, joining with a 5s cap."""
     done = threading.Event()
 
     def run():
-        if flush() is not False:
+        if flush(roots) is True:
             done.set()
 
     th = threading.Thread(target=run, daemon=True)
@@ -326,18 +358,31 @@ def handle_stop(payload: dict, is_session_end: bool = False) -> dict | None:
                 to_emit.append(ask)
                 newly_emitted_keys.append(key)
 
+        debug_log(
+            f"Stop: {len(records)} records total, {len(turns)} complete turns,"
+            f" {len(asks)} asks, {len(to_emit)} new complete asks, session={session_id}"
+        )
+
+        if not to_emit:
+            st.pending_submissions = sorted(pending)
+            _state.save_state(session_id, st)
+            return
+
+        # Keep the claim through export so a concurrent SessionEnd cannot send
+        # these asks twice. Leave the original grants on disk on any failure.
+        roots = _export_asks(to_emit, cfg, git, session_id, tpath)
+        if roots is None:
+            debug_log("Stop: export unconfirmed, retaining prompts for retry")
+            return
         st.pending_submissions = sorted(pending)
         st.emitted_ask_keys = sorted(emitted | set(newly_emitted_keys))
         _state.save_state(session_id, st)
+        delivery = record_delivery(cfg, session_id, roots) if not payload.get("agent_id") else None
+    if delivery:
+        return check_delivery(cfg, *delivery)
 
-    debug_log(
-        f"Stop: {len(records)} records total, {len(turns)} complete turns,"
-        f" {len(asks)} asks, {len(to_emit)} new complete asks, session={session_id}"
-    )
 
-    if not to_emit:
-        return
-
+def _export_asks(to_emit, cfg, git, session_id, tpath):
     tracer, flush = _tracer(cfg, git)
 
     from .subagents import make_emitter
@@ -358,10 +403,9 @@ def handle_stop(payload: dict, is_session_end: bool = False) -> dict | None:
         if root:
             roots[ask_turns[0].user_msg.get("promptId")] = root
 
-    flushed = _capped_flush(flush)
-    debug_log(f"Stop: emitted {len(to_emit)} ask-traces, flush capped")
-    if flushed and roots and not payload.get("agent_id"):
-        return record_delivery(cfg, session_id, roots)
+    if _capped_flush(flush, set(roots.values())):
+        return roots
+    return None
 
 
 def handle_subagent_stop(payload: dict) -> None:

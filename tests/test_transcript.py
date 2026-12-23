@@ -186,7 +186,7 @@ def test_cross_read_turn_split_regression(tmp_path, monkeypatch, replay_submits)
     exp = InMemorySpanExporter()
     def fake_tracer(cfg, git):
         prov = TracerProvider(); prov.add_span_processor(SimpleSpanProcessor(exp))
-        return prov.get_tracer("t"), (lambda: None)
+        return prov.get_tracer("t"), (lambda roots: True)
     monkeypatch.setattr(emit, "_tracer", fake_tracer)
     monkeypatch.setattr(emit, "_resolve_git", lambda payload, st: ("", ""))
 

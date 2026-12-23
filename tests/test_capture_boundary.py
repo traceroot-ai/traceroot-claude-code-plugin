@@ -11,7 +11,7 @@ def captured(tmp_path, monkeypatch):
     monkeypatch.setattr(state, "STATE_ROOT", tmp_path)
     monkeypatch.setenv("TRACEROOT_API_KEY", "local-test-key")
     monkeypatch.setattr(emit, "_resolve_git", lambda *_: ("", ""))
-    monkeypatch.setattr(emit, "_tracer", lambda *_: (None, lambda: None))
+    monkeypatch.setattr(emit, "_tracer", lambda *_: (None, lambda roots: True))
     sent = []
     monkeypatch.setattr(emit._s, "build_ask_spans",
                         lambda tracer, turns, *a, **kw: sent.append([emit._t._user_text(t) for t in turns]))
