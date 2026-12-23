@@ -83,6 +83,18 @@ def middle_truncate(s: str, max_chars: int) -> str:
     return f"{s[:half]}\n…[{len(s)} chars, middle elided]…\n{s[-half:]}"
 
 
+def _json(value) -> str:
+    """
+    Serialize value for a span attribute, keeping non-ASCII text readable.
+
+    The default \\uXXXX escapes make such text unreadable in the trace and spend
+    at least six characters of max_chars on each one. A lone surrogate has no UTF-8
+    form and would fail the export, so it becomes "?".
+    """
+    text = json.dumps(value, default=str, ensure_ascii=False)
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
 def _text(content) -> str:
     """Extract concatenated text blocks from a content field (str or list)."""
     if isinstance(content, str):
@@ -205,14 +217,14 @@ def _build_turn_spans_into(
             # Asymmetric by design — don't assume json.loads() works on every value.
             OI["OUTPUT"]:         (
                                     middle_truncate(
-                                        json.dumps({
+                                        _json({
                                             "role": "assistant",
                                             "content": call.text,
                                             "tool_calls": [
                                                 {"name": tc["name"], "input": tc.get("input")}
                                                 for tc in call.tool_calls
                                             ],
-                                        }, default=str),
+                                        }),
                                         max_chars,
                                     )
                                     if call.tool_calls
@@ -220,7 +232,7 @@ def _build_turn_spans_into(
                                 ),
         }
         if input_delta is not None:
-            llm_attrs[OI["INPUT"]] = middle_truncate(json.dumps(input_delta, default=str), max_chars)
+            llm_attrs[OI["INPUT"]] = middle_truncate(_json(input_delta), max_chars)
         if call.thinking:
             llm_attrs["gen_ai.thinking"] = middle_truncate(call.thinking, max_chars)
 
@@ -271,7 +283,7 @@ def _build_turn_spans_into(
             if isinstance(result_content, str):
                 output_str = result_content
             else:
-                output_str = json.dumps(result_content, default=str)
+                output_str = _json(result_content)
 
             tool_attrs = {
                 OI["KIND"]:         "TOOL",
@@ -280,7 +292,7 @@ def _build_turn_spans_into(
                 OI["GEN_TOOL"]:     tc.get("name"),
                 OI["TOOL_CALL_ID"]: tid,
                 OI["INPUT"]:        middle_truncate(
-                                        json.dumps(tc.get("input"), default=str),
+                                        _json(tc.get("input")),
                                         max_chars,
                                     ),
                 OI["OUTPUT"]:       middle_truncate(output_str, max_chars),

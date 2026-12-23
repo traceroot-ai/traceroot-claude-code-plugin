@@ -763,3 +763,67 @@ def test_successful_tool_result_is_not_error():
     assert tool_spans[0].status.status_code != StatusCode.ERROR, (
         "A successful tool result must not produce an ERROR span"
     )
+
+
+# ---------------------------------------------------------------------------
+# Non-ASCII content
+# ---------------------------------------------------------------------------
+
+def _non_ascii_turn(text):
+    """A turn whose prompt, replies, tool input and tool output all contain `text`."""
+    return Turn(
+        user_msg={"message": {"role": "user", "content": text}, "timestamp": "2026-06-22T00:00:00Z"},
+        assistant_msgs=[
+            {"type": "assistant", "requestId": "r1", "timestamp": "2026-06-22T00:00:01Z",
+             "message": {"id": "r1", "model": "claude-opus-4-8",
+                         "content": [{"type": "text", "text": text},
+                                     {"type": "tool_use", "id": "t1", "name": "Grep", "input": {"pattern": text}}],
+                         "usage": {"input_tokens": 2, "output_tokens": 10}}},
+            {"type": "assistant", "requestId": "r2", "timestamp": "2026-06-22T00:00:03Z",
+             "message": {"id": "r2", "model": "claude-opus-4-8",
+                         "content": [{"type": "text", "text": text}],
+                         "usage": {"input_tokens": 2, "output_tokens": 10}}},
+        ],
+        tool_results={"t1": {"content": [{"type": "text", "text": text}], "timestamp": "2026-06-22T00:00:02Z"}})
+
+
+def _content_attributes(text, max_chars=20000):
+    """The input and output of the AGENT, LLM and TOOL spans, by span and key."""
+    tracer, exp = _tracer()
+    spans.build_turn_spans(tracer, _non_ascii_turn(text), session_id="s", git=("", ""), tags=[], max_chars=max_chars)
+    llm1, llm2 = sorted((s for s in exp.get_finished_spans() if s.attributes[spans.OI["KIND"]] == "LLM"),
+                        key=lambda s: s.start_time)
+    tool = next(s for s in exp.get_finished_spans() if s.attributes[spans.OI["KIND"]] == "TOOL")
+    agent = next(s for s in exp.get_finished_spans() if s.attributes[spans.OI["KIND"]] == "AGENT")
+    return {
+        "agent input": agent.attributes[spans.OI["INPUT"]],
+        "agent output": agent.attributes[spans.OI["OUTPUT"]],
+        "first call input": llm1.attributes[spans.OI["INPUT"]],
+        "first call output": llm1.attributes[spans.OI["OUTPUT"]],
+        "second call input": llm2.attributes[spans.OI["INPUT"]],
+        "second call output": llm2.attributes[spans.OI["OUTPUT"]],
+        "tool input": tool.attributes[spans.OI["INPUT"]],
+        "tool output": tool.attributes[spans.OI["OUTPUT"]],
+    }
+
+
+def test_non_ascii_content_is_not_escaped():
+    text = "修复登录 café 🙂"
+    for name, value in _content_attributes(text).items():
+        assert text in value, f"{name}: {value}"
+
+
+def test_non_ascii_content_within_max_chars_is_not_truncated():
+    # 100 characters, but 600 once escaped.
+    text = "修" * 100
+    for name, value in _content_attributes(text, max_chars=400).items():
+        assert text in value, f"{name}: {value}"
+
+
+def test_lone_surrogate_in_structured_content_can_be_encoded():
+    # A transcript can hold half of a surrogate pair. json.loads accepts it, but it
+    # has no UTF-8 encoding, so left as is it could not be exported.
+    attributes = _content_attributes("cut \ud83d here")
+    for name in ("first call output", "tool input", "tool output"):
+        attributes[name].encode("utf-8")
+        assert "cut ? here" in attributes[name]
