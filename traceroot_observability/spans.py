@@ -440,7 +440,7 @@ def build_ask_spans(
     tags: list,
     max_chars: int,
     subagent_emitter=None,
-) -> None:
+) -> tuple[str, str] | None:
     """
     Build and emit a backdated OTEL span tree for one Ask.
 
@@ -503,3 +503,7 @@ def build_ask_spans(
         root.set_attribute(OI["OUTPUT"], middle_truncate(ask_last_text, max_chars))
 
     root.end(end_time=ask_max_end_ns)
+    context = root.get_span_context()
+    if context.is_valid:
+        return f"{context.trace_id:032x}", f"{context.span_id:016x}"
+    return None

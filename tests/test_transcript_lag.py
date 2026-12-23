@@ -46,7 +46,7 @@ def _setup(tmp_path, monkeypatch, reads):
     def fake_tracer(cfg, git):
         prov = TracerProvider()
         prov.add_span_processor(SimpleSpanProcessor(exp))
-        return prov.get_tracer("t"), (lambda: None)
+        return prov.get_tracer("t"), (lambda roots: True)
 
     calls = []
 

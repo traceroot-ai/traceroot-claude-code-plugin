@@ -49,7 +49,7 @@ def _build_tracer_and_exporter():
     tracer = prov.get_tracer("traceroot.claude-code")
 
     def fake_tracer(cfg, git):
-        return tracer, lambda: None
+        return tracer, lambda roots: True
 
     return tracer, exp, fake_tracer
 

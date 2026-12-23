@@ -35,6 +35,7 @@ import hmac
 import threading
 import time
 from .config import load_config
+from .setup import bind_turn, capture_since, check_delivery, record_delivery
 from . import state as _state
 from . import transcript as _t
 from . import spans as _s
@@ -49,7 +50,7 @@ def _tracer(cfg, git):
     """Initialise traceroot and return (tracer, flush_fn).
 
     Called at most once per handle_stop invocation.  The flush_fn runs
-    traceroot.flush() + traceroot.shutdown() inside the capped thread.
+    the observed batch flush and shutdown inside the capped thread.
     """
     import traceroot
     from opentelemetry import trace as _trace
@@ -63,14 +64,47 @@ def _tracer(cfg, git):
     )
     tracer = _trace.get_tracer("traceroot.claude-code")
 
-    def flush():
-        try:
-            traceroot.flush()
-            traceroot.shutdown()
-        except Exception:
-            pass
+    return tracer, _watch_exports(traceroot)
 
-    return tracer, flush
+
+def _watch_exports(sdk):
+    """Observe the exporter before any batch can run. A flush can succeed on HTTP 401."""
+    from opentelemetry.sdk.trace.export import SpanExportResult
+
+    processor = sdk.get_client().span_processor
+    exporter = processor.span_exporter
+    original = exporter.export
+    accepted = set()
+    failed = False
+
+    def observe(spans):
+        nonlocal failed
+        try:
+            result = original(spans)
+            if result is SpanExportResult.SUCCESS:
+                accepted.update((f"{s.context.trace_id:032x}", f"{s.context.span_id:016x}") for s in spans)
+            else:
+                failed = True
+            return result
+        except Exception:
+            failed = True
+            raise
+
+    exporter.export = observe
+
+    def flush(roots):
+        try:
+            try:
+                flushed = processor.force_flush()
+            finally:
+                sdk.shutdown()
+            return bool(roots) and not failed and flushed is not False and roots <= accepted
+        except Exception:
+            return False
+        finally:
+            exporter.export = original
+
+    return flush
 
 
 def _resolve_git(payload, st):
@@ -103,11 +137,18 @@ def _resolve_git(payload, st):
 # Flush cap
 # ---------------------------------------------------------------------------
 
-def _capped_flush(flush):
+def _capped_flush(flush, roots):
     """Run flush() on a daemon thread, joining with a 5s cap."""
-    th = threading.Thread(target=flush, daemon=True)
+    done = threading.Event()
+
+    def run():
+        if flush(roots) is True:
+            done.set()
+
+    th = threading.Thread(target=run, daemon=True)
     th.start()
     th.join(5.0)
+    return done.is_set()
 
 
 # ---------------------------------------------------------------------------
@@ -243,10 +284,10 @@ def _submission(cfg, sid, prompt_id):
     return hmac.digest(cfg.api_key.encode(), data, "sha256").hex()
 
 
-def handle_submit(payload: dict) -> None:
+def handle_submit(payload: dict) -> dict | None:
     cfg = load_config()
     sid = payload.get("session_id")
-    if not cfg.api_key or not sid:
+    if not cfg.api_key or not sid or payload.get("agent_id"):
         return
     token = _submission(cfg, sid, payload.get("prompt_id"))
     if token is None:
@@ -256,21 +297,22 @@ def handle_submit(payload: dict) -> None:
         if token not in st.pending_submissions:
             st.pending_submissions.append(token)
             _state.save_state(sid, st)
+            return bind_turn(cfg, payload)
 
 
-def dispatch(payload: dict) -> None:
+def dispatch(payload: dict) -> dict | None:
     event = payload.get("hook_event_name")
     if event == "UserPromptSubmit":
-        handle_submit(payload)
+        return handle_submit(payload)
     elif event == "Stop":
-        handle_stop(payload)
+        return handle_stop(payload)
     elif event == "SubagentStop":
         handle_subagent_stop(payload)
     elif event == "SessionEnd":
-        handle_session_end(payload)
+        return handle_session_end(payload)
 
 
-def handle_stop(payload: dict, is_session_end: bool = False) -> None:
+def handle_stop(payload: dict, is_session_end: bool = False) -> dict | None:
     """Main Stop hook: emit one trace per new completed ask in the transcript."""
     cfg = load_config()
     if not cfg.api_key:
@@ -299,9 +341,13 @@ def handle_stop(payload: dict, is_session_end: bool = False) -> None:
         emitted = set(st.emitted_ask_keys)
         to_emit = []
         newly_emitted_keys = []
+        since = capture_since(cfg)
         for ask in asks:
             token = _submission(cfg, session_id, ask[0].user_msg.get("promptId"))
             if token is None or token not in pending:
+                continue
+            if since and (_s._ns(ask[0].user_msg.get("timestamp")) or 0) < since * 1_000_000:
+                pending.discard(token)
                 continue
             key = _ask_key(ask)
             if key in emitted:
@@ -312,25 +358,39 @@ def handle_stop(payload: dict, is_session_end: bool = False) -> None:
                 to_emit.append(ask)
                 newly_emitted_keys.append(key)
 
+        debug_log(
+            f"Stop: {len(records)} records total, {len(turns)} complete turns,"
+            f" {len(asks)} asks, {len(to_emit)} new complete asks, session={session_id}"
+        )
+
+        if not to_emit:
+            st.pending_submissions = sorted(pending)
+            _state.save_state(session_id, st)
+            return
+
+        # Keep the claim through export so a concurrent SessionEnd cannot send
+        # these asks twice. Leave the original grants on disk on any failure.
+        roots = _export_asks(to_emit, cfg, git, session_id, tpath)
+        if roots is None:
+            debug_log("Stop: export unconfirmed, retaining prompts for retry")
+            return
         st.pending_submissions = sorted(pending)
         st.emitted_ask_keys = sorted(emitted | set(newly_emitted_keys))
         _state.save_state(session_id, st)
+        delivery = record_delivery(cfg, session_id, roots) if not payload.get("agent_id") else None
+    if delivery:
+        return check_delivery(cfg, *delivery)
 
-    debug_log(
-        f"Stop: {len(records)} records total, {len(turns)} complete turns,"
-        f" {len(asks)} asks, {len(to_emit)} new complete asks, session={session_id}"
-    )
 
-    if not to_emit:
-        return
-
+def _export_asks(to_emit, cfg, git, session_id, tpath):
     tracer, flush = _tracer(cfg, git)
 
     from .subagents import make_emitter
     emitter = make_emitter(session_id, tpath)
 
+    roots = {}
     for ask_turns in to_emit:
-        _s.build_ask_spans(
+        root = _s.build_ask_spans(
             tracer,
             ask_turns,
             session_id,
@@ -340,8 +400,12 @@ def handle_stop(payload: dict, is_session_end: bool = False) -> None:
             subagent_emitter=emitter,
         )
 
-    _capped_flush(flush)
-    debug_log(f"Stop: emitted {len(to_emit)} ask-traces, flush capped")
+        if root:
+            roots[ask_turns[0].user_msg.get("promptId")] = root
+
+    if _capped_flush(flush, set(roots.values())):
+        return roots
+    return None
 
 
 def handle_subagent_stop(payload: dict) -> None:
@@ -369,9 +433,9 @@ def handle_subagent_stop(payload: dict) -> None:
     )
 
 
-def handle_session_end(payload: dict) -> None:
+def handle_session_end(payload: dict) -> dict | None:
     """SessionEnd hook: flush any trailing ask not yet emitted by a Stop."""
     cfg = load_config()
     if not cfg.api_key:
         return
-    handle_stop({**payload, "hook_event_name": "Stop"}, is_session_end=True)
+    return handle_stop({**payload, "hook_event_name": "Stop"}, is_session_end=True)

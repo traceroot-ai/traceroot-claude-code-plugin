@@ -19,7 +19,9 @@ def main() -> int:
             f"hook fired: {payload.get('hook_event_name')}"
             f" session={payload.get('session_id')}"
         )
-        dispatch(payload)
+        output = dispatch(payload)
+        if output:
+            print(json.dumps(output))
     except Exception:
         try:
             from traceroot_observability.debug import debug_exc

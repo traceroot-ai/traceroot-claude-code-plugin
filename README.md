@@ -8,6 +8,10 @@ Each traced turn shows the LLM calls, tool invocations, token usage, and nested 
 
 ---
 
+## Verify a coding session
+
+When you use the [CLI session setup preview](https://github.com/traceroot-ai/traceroot-cli#connect-a-coding-session), the plugin records the next matching top-level turn under `~/.config/traceroot/session-setup`. If the first prompt is interrupted, send another message in the same chat. The private receipt contains identifiers and timestamps only. With a saved login, the plugin runs `traceroot plugins status --attempt <id>` once after the first completed turn is exported. The CLI checks that exact chat, project and completed root span before showing the link. An upload rejected by the server stays pending for the next Stop or SessionEnd. If the trace is still pending after a successful upload, the next message in the same chat asks the agent to check once more. You can also run the status command yourself. The CLI pins each newly issued key to the approved host. Changing the host requires a new key. Without the preview, use the manual steps below.
+
 ## Installation
 
 ### Plugin marketplace (recommended)

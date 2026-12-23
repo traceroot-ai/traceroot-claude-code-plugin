@@ -20,7 +20,7 @@ def test_handle_stop_emits_one_trace_per_turn(tmp_path, monkeypatch, replay_subm
     exp = InMemorySpanExporter()
     def fake_tracer(cfg, git):
         prov = TracerProvider(); prov.add_span_processor(SimpleSpanProcessor(exp))
-        return prov.get_tracer("traceroot.claude-code"), (lambda: None)
+        return prov.get_tracer("traceroot.claude-code"), (lambda roots: True)
     monkeypatch.setattr(emit, "_tracer", fake_tracer)
     monkeypatch.setattr(emit, "_resolve_git", lambda payload, st: ("o/r", "abc"))
     replay_submits("sess", tpath)

@@ -219,7 +219,7 @@ def test_handle_stop_emits_complete_asks_only(tmp_path, monkeypatch, replay_subm
     exp = InMemorySpanExporter()
     def fake_tracer(cfg, git):
         prov = TracerProvider(); prov.add_span_processor(SimpleSpanProcessor(exp))
-        return prov.get_tracer("t"), (lambda: None)
+        return prov.get_tracer("t"), (lambda roots: True)
     monkeypatch.setattr(emit, "_tracer", fake_tracer)
     monkeypatch.setattr(emit, "_resolve_git", lambda payload, st: ("", ""))
 
@@ -368,7 +368,7 @@ def test_out_of_order_emission(tmp_path, monkeypatch, replay_submits):
     exp = InMemorySpanExporter()
     def fake_tracer(cfg, git):
         prov = TracerProvider(); prov.add_span_processor(SimpleSpanProcessor(exp))
-        return prov.get_tracer("t"), (lambda: None)
+        return prov.get_tracer("t"), (lambda roots: True)
     monkeypatch.setattr(emit, "_tracer", fake_tracer)
     monkeypatch.setattr(emit, "_resolve_git", lambda payload, st: ("", ""))
 
@@ -434,7 +434,7 @@ def test_handle_stop_emits_foreground_subagent_ask(tmp_path, monkeypatch, replay
     exp = InMemorySpanExporter()
     def fake_tracer(cfg, git):
         prov = TracerProvider(); prov.add_span_processor(SimpleSpanProcessor(exp))
-        return prov.get_tracer("t"), (lambda: None)
+        return prov.get_tracer("t"), (lambda roots: True)
     monkeypatch.setattr(emit, "_tracer", fake_tracer)
     monkeypatch.setattr(emit, "_resolve_git", lambda payload, st: ("", ""))
 
@@ -472,7 +472,7 @@ def test_handle_stop_holds_subagent_with_no_result_row(tmp_path, monkeypatch, re
     exp = InMemorySpanExporter()
     def fake_tracer(cfg, git):
         prov = TracerProvider(); prov.add_span_processor(SimpleSpanProcessor(exp))
-        return prov.get_tracer("t"), (lambda: None)
+        return prov.get_tracer("t"), (lambda roots: True)
     monkeypatch.setattr(emit, "_tracer", fake_tracer)
     monkeypatch.setattr(emit, "_resolve_git", lambda payload, st: ("", ""))
 
