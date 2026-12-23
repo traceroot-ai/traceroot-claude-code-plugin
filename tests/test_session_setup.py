@@ -37,7 +37,7 @@ def setup(tmp_path, monkeypatch):
 
 
 def submit(**kw):
-    emit.dispatch({"hook_event_name": "UserPromptSubmit", "session_id": "A",
+    return emit.dispatch({"hook_event_name": "UserPromptSubmit", "session_id": "A",
                    "prompt_id": "new", "prompt": "hello", **kw})
 
 
@@ -104,3 +104,88 @@ def test_only_new_cli_key_is_held_until_host_is_verified(setup, monkeypatch):
     assert not load_config().api_key
     monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_TRACEROOT_API_KEY", "manual")
     assert load_config().api_key == "manual"
+
+
+def verifier(path, write, monkeypatch, status, *, marker=False, tamper=False):
+    from types import SimpleNamespace
+    from traceroot_observability import setup as protocol
+
+    original = json.loads((path.parent / "claude-code.json").read_text())
+    node, binary, credentials = (str(path.parent / name) for name in ("node", "cli.mjs", "login"))
+    session = None if marker else original["session"]
+    message = "\0".join(("verify-v2", original["binding"], session or "", str(original["armedAt"]),
+                         str(original["expiresAt"]), node, binary, credentials))
+    signature = hmac.digest(b"fake-setup-key", message.encode(), "sha256").hex()
+    write(session=session, verifier=dict(node=node, bin=binary, credentials=credentials,
+                                        signature="invalid" if tamper else signature))
+    calls = []
+
+    def run(argv, **kw):
+        assert argv == [node, binary, "plugins", "status", "--attempt", path.name,
+                        "--json", "--timeout", "1800"]
+        assert "PATH" not in kw["env"] and "NODE_OPTIONS" not in kw["env"]
+        calls.append(argv)
+        return SimpleNamespace(stdout=json.dumps(dict(attempt=path.name, status=status,
+                                                      trace_url="https://example.org/traces/exact")))
+    monkeypatch.setattr(protocol.subprocess, "run", run)
+    return calls
+
+
+def export(path, prompt_id="new", user_time="2026-12-22T01:01:01Z"):
+    transcript = path.parent / "session.jsonl"
+    rows = [
+        dict(type="user", timestamp=user_time, promptId=prompt_id,
+             message=dict(role="user", content="hello")),
+        dict(type="assistant", timestamp="2026-12-22T01:01:02Z",
+             message=dict(role="assistant", content="reply")),
+    ]
+    transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return emit.dispatch(dict(hook_event_name="SessionEnd", session_id="A", transcript_path=str(transcript)))
+
+
+@pytest.mark.parametrize("status", ["verified", "mismatch", "expired"])
+def test_first_export_checks_once_and_only_shows_a_verified_link(setup, monkeypatch, status):
+    path, _, write = setup
+    calls = verifier(path, write, monkeypatch, status)
+    submit()
+    out = export(path)
+    if status == "verified":
+        assert "https://example.org/traces/exact" in out["systemMessage"]
+    else:
+        assert out is None
+    assert export(path) is None
+    assert len(calls) == 1
+    assert submit(prompt_id="next") is None
+
+
+@pytest.mark.parametrize("marker", [True, False])
+def test_only_the_next_user_message_in_the_bound_chat_can_claim_a_retry(setup, monkeypatch, marker):
+    path, _, write = setup
+    calls = verifier(path, write, monkeypatch, "waiting_for_turn", marker=marker)
+    submit(prompt="traceroot-verify-" + path.name if marker else "hello")
+    assert export(path) is None
+    assert submit(prompt_id="next", session_id="other") is None
+    assert submit(prompt_id="next", agent_id="child") is None
+    assert submit() is None
+    out = submit(prompt_id="next")["hookSpecificOutput"]
+    assert out["hookEventName"] == "UserPromptSubmit"
+    assert f"traceroot plugins status --attempt {path.name} --json once" in out["additionalContext"]
+    assert submit(prompt_id="another") is None
+    assert len(calls) == 1
+
+
+def test_invalid_verifier_never_runs(setup, monkeypatch):
+    path, _, write = setup
+    calls = verifier(path, write, monkeypatch, "verified", tamper=True)
+    submit()
+    assert export(path) is None
+    assert not calls
+
+
+def test_turn_started_before_consent_is_never_exported(setup):
+    path, exp, write = setup
+    write(armedAt=int(time.time() * 1000) - 1)
+    submit()
+    assert export(path, user_time="2025-01-01T00:00:00Z") is None
+    assert not exp.get_finished_spans()
+    assert not path.with_suffix(".receipt").exists()

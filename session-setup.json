@@ -1,1 +1,1 @@
-{ "protocol": 1, "client": "claude-code", "capture": "submitted-turns" }
+{ "protocol": 2, "client": "claude-code", "capture": "submitted-turns" }

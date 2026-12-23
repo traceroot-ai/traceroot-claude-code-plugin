@@ -35,7 +35,7 @@ import hmac
 import threading
 import time
 from .config import load_config
-from .setup import bind_turn, record_delivery
+from .setup import bind_turn, capture_since, record_delivery
 from . import state as _state
 from . import transcript as _t
 from . import spans as _s
@@ -252,7 +252,7 @@ def _submission(cfg, sid, prompt_id):
     return hmac.digest(cfg.api_key.encode(), data, "sha256").hex()
 
 
-def handle_submit(payload: dict) -> None:
+def handle_submit(payload: dict) -> dict | None:
     cfg = load_config()
     sid = payload.get("session_id")
     if not cfg.api_key or not sid or payload.get("agent_id"):
@@ -265,22 +265,22 @@ def handle_submit(payload: dict) -> None:
         if token not in st.pending_submissions:
             st.pending_submissions.append(token)
             _state.save_state(sid, st)
-            bind_turn(cfg, payload)
+            return bind_turn(cfg, payload)
 
 
-def dispatch(payload: dict) -> None:
+def dispatch(payload: dict) -> dict | None:
     event = payload.get("hook_event_name")
     if event == "UserPromptSubmit":
-        handle_submit(payload)
+        return handle_submit(payload)
     elif event == "Stop":
-        handle_stop(payload)
+        return handle_stop(payload)
     elif event == "SubagentStop":
         handle_subagent_stop(payload)
     elif event == "SessionEnd":
-        handle_session_end(payload)
+        return handle_session_end(payload)
 
 
-def handle_stop(payload: dict, is_session_end: bool = False) -> None:
+def handle_stop(payload: dict, is_session_end: bool = False) -> dict | None:
     """Main Stop hook: emit one trace per new completed ask in the transcript."""
     cfg = load_config()
     if not cfg.api_key:
@@ -309,9 +309,13 @@ def handle_stop(payload: dict, is_session_end: bool = False) -> None:
         emitted = set(st.emitted_ask_keys)
         to_emit = []
         newly_emitted_keys = []
+        since = capture_since(cfg)
         for ask in asks:
             token = _submission(cfg, session_id, ask[0].user_msg.get("promptId"))
             if token is None or token not in pending:
+                continue
+            if since and (_s._ns(ask[0].user_msg.get("timestamp")) or 0) < since * 1_000_000:
+                pending.discard(token)
                 continue
             key = _ask_key(ask)
             if key in emitted:
@@ -355,9 +359,9 @@ def handle_stop(payload: dict, is_session_end: bool = False) -> None:
             roots[ask_turns[0].user_msg.get("promptId")] = root
 
     flushed = _capped_flush(flush)
-    if flushed and roots and not payload.get("agent_id"):
-        record_delivery(cfg, session_id, roots)
     debug_log(f"Stop: emitted {len(to_emit)} ask-traces, flush capped")
+    if flushed and roots and not payload.get("agent_id"):
+        return record_delivery(cfg, session_id, roots)
 
 
 def handle_subagent_stop(payload: dict) -> None:
@@ -385,9 +389,9 @@ def handle_subagent_stop(payload: dict) -> None:
     )
 
 
-def handle_session_end(payload: dict) -> None:
+def handle_session_end(payload: dict) -> dict | None:
     """SessionEnd hook: flush any trailing ask not yet emitted by a Stop."""
     cfg = load_config()
     if not cfg.api_key:
         return
-    handle_stop({**payload, "hook_event_name": "Stop"}, is_session_end=True)
+    return handle_stop({**payload, "hook_event_name": "Stop"}, is_session_end=True)

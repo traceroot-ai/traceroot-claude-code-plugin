@@ -1,9 +1,10 @@
-"""Private local handoff to traceroot sessions status, never a second export."""
+"""Private local handoff to traceroot plugins status, never a second export."""
 
 import hmac
 import json
 import os
 import re
+import subprocess
 import time
 from pathlib import Path
 
@@ -47,6 +48,36 @@ def _write_once(path, record):
         json.dump(record, f)
 
 
+def capture_since(cfg):
+    """Exclude prompts that started before the current setup, even on resumed chats."""
+    try:
+        active = _active(cfg)
+        return active[1]["armedAt"] if active else 0
+    except (OSError, KeyError, ValueError, TypeError):
+        return 0
+
+
+def _retry(path, payload, attempt):
+    bound = json.loads(path.with_suffix(".turn").read_text())
+    if (bound["session"] != payload["session_id"] or bound["turn"] == payload["prompt_id"]
+            or bound["submittedAt"] < attempt["armedAt"]):
+        return
+    receipt = json.loads(path.with_suffix(".receipt").read_text())
+    if (receipt["attempt"] != attempt["attempt"] or receipt["client"] != attempt["client"]
+            or receipt["session"] != bound["session"] or receipt["turn"] != bound["turn"]):
+        return
+    # Only one subsequent top-level submit in this chat can claim the retry.
+    path.with_suffix(".retry").rename(path.with_suffix(".claimed"))
+    return {"hookSpecificOutput": {
+        "hookEventName": "UserPromptSubmit",
+        "additionalContext": (
+            f"For this turn only, run traceroot plugins status --attempt {path.name} --json once. "
+            "Share trace_url only if status is verified. If pending or unavailable, "
+            "give the user the command for a manual check. Do not poll."
+        ),
+    }}
+
+
 def bind_turn(cfg, payload):
     if payload.get("agent_id"):
         return
@@ -55,16 +86,56 @@ def bind_turn(cfg, payload):
         if not active:
             return
         path, attempt = active
-        if attempt.get("session"):
-            if payload["session_id"] != attempt["session"]:
-                return
-        elif str(payload.get("prompt", "")).strip() != "traceroot-verify-" + attempt["attempt"]:
+        if attempt.get("session") and payload["session_id"] != attempt["session"]:
+            return
+        if path.with_suffix(".turn").exists():
+            return _retry(path, payload, attempt)
+        if not attempt.get("session") and str(payload.get("prompt", "")).strip() != "traceroot-verify-" + attempt["attempt"]:
             return
         _write_once(path.with_suffix(".turn"), {
             "session": payload["session_id"], "turn": payload["prompt_id"], "submittedAt": _now(),
         })
     except (OSError, KeyError, ValueError, TypeError):
         pass  # Absent, expired, already bound or unreadable: keep normal tracing independent.
+
+
+def _check_delivery(cfg, path, attempt):
+    """Run only the pinned CLI, with no project environment, shell or PATH lookup."""
+    command = f"traceroot plugins status --attempt {path.name}"
+    manual = {"systemMessage": f"Check this trace with {command}"}
+    verifier = attempt.get("verifier")
+    if not verifier:
+        return manual
+    node, binary, credentials = (verifier[k] for k in ("node", "bin", "credentials"))
+    data = "\0".join(("verify-v2", attempt["binding"], attempt.get("session") or "",
+                      str(attempt["armedAt"]), str(attempt["expiresAt"]), node, binary, credentials))
+    signature = hmac.digest(cfg.api_key.encode(), data.encode(), "sha256").hex()
+    if (not hmac.compare_digest(signature, verifier["signature"])
+            or not all(os.path.isabs(p) for p in (node, binary, credentials))
+            or _now() >= attempt["expiresAt"]):
+        return
+    home = str(Path.home())
+    try:
+        proc = subprocess.run(
+            [node, binary, "plugins", "status", "--attempt", path.name, "--json", "--timeout", "1800"],
+            cwd=home, env={
+                "HOME": home, "USERPROFILE": home, "TRACEROOT_CREDENTIALS_PATH": credentials,
+                "TRACEROOT_SESSION_SETUP_METRICS": os.getenv("TRACEROOT_SESSION_SETUP_METRICS", ""),
+            },
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=5, check=True,
+        )
+        result = json.loads(proc.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return manual
+    if result.get("attempt") != path.name or _now() >= attempt["expiresAt"]:
+        return
+    if result.get("status") == "verified" and result.get("trace_url"):
+        return {"systemMessage": f"traceroot verified this chat.\n{result['trace_url']}"}
+    if result.get("status") == "waiting_for_turn":
+        _write_once(path.with_suffix(".retry"), {})
+    elif result.get("status") in ("needs_login", "retry"):
+        return manual
 
 
 def record_delivery(cfg, session, roots):
@@ -85,5 +156,6 @@ def record_delivery(cfg, session, roots):
             "attempt": attempt["attempt"], "client": attempt["client"], "session": session,
             "turn": bound["turn"], "trace": root[0], "root": root[1], "sentAt": _now(),
         })
+        return _check_delivery(cfg, path, attempt)
     except (OSError, KeyError, ValueError, TypeError):
         pass
