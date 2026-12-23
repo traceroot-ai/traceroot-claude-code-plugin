@@ -31,6 +31,7 @@ Ask grouping:
     - is_session_end (flush everything)
 """
 
+import os
 import threading
 import time
 from .config import load_config
@@ -72,26 +73,39 @@ def _tracer(cfg, git):
     return tracer, flush
 
 
+def _repo_dir(cwd):
+    """The nearest directory at or above cwd that holds a .git, or cwd if there is none."""
+    path = os.path.abspath(cwd)
+    while not os.path.exists(os.path.join(path, ".git")):
+        parent = os.path.dirname(path)
+        if parent == path:
+            return cwd
+        path = parent
+    return path
+
+
 def _resolve_git(payload, st):
-    """Return (repo, ref) for the current session.
+    """Return (repo, ref) for the asks this Stop emits.
 
     Priority:
-    1. Values already on the SessionState (cached from a prior Stop).
-    2. git_context_from_files(cwd) — reads .git/config + .git/HEAD directly,
-       no git subprocess needed (works in containers without a git binary).
+    1. git_context_from_files, for the repo cwd is in — reads .git/config + .git/HEAD
+       directly, no git subprocess needed (works in containers without a git binary).
+       Read on every Stop, because the ref is the HEAD commit and a session can
+       commit, switch branches or move to another repo between asks.
+    2. The values the last successful read left on the SessionState, when cwd is
+       not in a repo.
 
     Note on real API: git_context_from_files returns {"git_repo": ..., "git_ref": ...}
     (not "repo"/"ref" as the brief sketched). Keys are adapted here accordingly.
     """
-    if st.git_repo or st.git_ref:
-        return st.git_repo, st.git_ref
-
     from traceroot import git_context  # transport-only reuse; never the instrumentor
     try:
         cwd = payload.get("cwd") or "."
-        ctx = git_context.git_context_from_files(cwd)
-        st.git_repo = ctx.get("git_repo")
-        st.git_ref = ctx.get("git_ref")
+        ctx = git_context.git_context_from_files(_repo_dir(cwd))
+        repo, ref = ctx.get("git_repo"), ctx.get("git_ref")
+        # Replace both together: a repo and a ref from different reads may not match.
+        if repo or ref:
+            st.git_repo, st.git_ref = repo, ref
     except Exception:
         pass
 
