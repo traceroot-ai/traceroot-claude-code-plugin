@@ -33,7 +33,7 @@ Ask grouping:
 
 import threading
 import time
-from .config import load_config
+from .config import host_url_error, load_config
 from . import state as _state
 from . import transcript as _t
 from . import spans as _s
@@ -247,6 +247,14 @@ def handle_stop(payload: dict, is_session_end: bool = False) -> None:
     """Main Stop hook: emit one trace per new completed ask in the transcript."""
     cfg = load_config()
     if not cfg.api_key:
+        return
+
+    # A plain-http host URL on a non-loopback host is a config error, not a
+    # warning: refuse before any tracer is initialised, so neither the API
+    # key nor any trace payload is sent to it in cleartext.
+    error = host_url_error(cfg.host_url)
+    if error is not None:
+        debug_log(f"Stop: tracing refused: {error}")
         return
 
     session_id = payload.get("session_id") or ""
