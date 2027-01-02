@@ -3,7 +3,8 @@ Transcript reader and turn assembler for Claude Code JSONL transcripts.
 
 Provides:
   - read_all_records(path: str) -> list[dict]  — reads the WHOLE file, parses each
-    line defensively (skip bad JSON, never raise). Immune to read-boundary splits.
+    line defensively (skip bad JSON and lines that are not transcript rows, never
+    raise). Immune to read-boundary splits.
   - assemble_turns(records)        — groups JSONL rows into Turn objects, retaining all
     assistant frames (per-requestId grouping happens in tokens.llm_calls, which uses
     the earliest frame as start_ts and the latest as end_ts to produce correct
@@ -30,7 +31,8 @@ def read_all_records(path: str) -> list[dict]:
     """
     Read and parse the entire transcript file.
 
-    Parses each newline-delimited JSON line defensively (skips bad JSON, never raises).
+    Parses each newline-delimited JSON line defensively (skips bad JSON and lines that
+    are not transcript rows, never raises).
     Returns all valid records. Immune to read-boundary splits — always sees the full file.
     """
     try:
@@ -44,9 +46,12 @@ def read_all_records(path: str) -> list[dict]:
         if not ln:
             continue
         try:
-            out.append(json.loads(ln))
+            row = json.loads(ln)
         except Exception:
             continue
+        # Bookkeeping rows have no message; when a row has one, readers call .get() on it.
+        if isinstance(row, dict) and isinstance(row.get("message", {}), dict):
+            out.append(row)
     return out
 
 
