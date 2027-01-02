@@ -477,3 +477,77 @@ def test_handle_stop_holds_subagent_with_no_result_row(tmp_path, monkeypatch):
     agent_spans = [s for s in exp.get_finished_spans()
                    if s.attributes.get(spans.OI["KIND"]) == "AGENT"]
     assert len(agent_spans) == 1, "SessionEnd must flush the pending ask"
+
+
+def test_root_covers_a_final_tool_that_outlives_the_last_response():
+    """A turn interrupted after its last tool ends with the tool, not the assistant message."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from traceroot_observability import spans, transcript
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tool_use = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make test"}}
+    turn = transcript.Turn(
+        user_msg={"timestamp": "2026-01-01T00:00:00Z", "message": {"content": "run the tests"}},
+        assistant_msgs=[{
+            "timestamp": "2026-01-01T00:00:01Z",
+            "requestId": "r1",
+            "message": {"model": "claude-opus-4-8", "content": [tool_use]},
+        }],
+        tool_results={"t1": {"content": "ok", "timestamp": "2026-01-01T00:01:01Z"}},
+    )
+
+    spans.build_ask_spans(provider.get_tracer("t"), [turn], "s", ("", ""), [], 1000)
+
+    by_name = {s.name: s for s in exporter.get_finished_spans()}
+    root, tool = by_name["Claude Code Turn"], by_name["Bash"]
+    assert root.end_time == tool.end_time
+    assert root.end_time - root.start_time == 61_000_000_000
+
+
+def test_agent_span_covers_its_subagents_final_tool(tmp_path, monkeypatch):
+    """A sub-agent interrupted after its last tool keeps its LLM span inside the Agent span."""
+    from traceroot_observability import subagents
+
+    monkeypatch.setattr(state, "STATE_ROOT", tmp_path / "state")
+
+    subagents_dir = tmp_path / "s" / "subagents"
+    subagents_dir.mkdir(parents=True)
+    (subagents_dir / "agent-a.meta.json").write_text(json.dumps({"toolUseId": "agent1"}))
+    bash = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "make test"}}
+    result = {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}
+    rows = [
+        {"type": "user", "timestamp": "2026-01-01T00:00:02Z",
+         "message": {"role": "user", "content": "run the tests"}},
+        {"type": "assistant", "timestamp": "2026-01-01T00:00:03Z", "requestId": "r2",
+         "message": {"role": "assistant", "id": "m2", "model": "sub-model", "content": [bash]}},
+        {"type": "user", "timestamp": "2026-01-01T00:00:30Z",
+         "message": {"role": "user", "content": [result]}},
+    ]
+    (subagents_dir / "agent-a.jsonl").write_text("\n".join(map(json.dumps, rows)))
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    agent = {"type": "tool_use", "id": "agent1", "name": "Agent", "input": {}}
+    turn = Turn(
+        user_msg={"timestamp": "2026-01-01T00:00:00Z", "message": {"content": "delegate it"}},
+        assistant_msgs=[{
+            "timestamp": "2026-01-01T00:00:01Z",
+            "requestId": "r1",
+            "message": {"model": "main-model", "content": [agent]},
+        }],
+        tool_results={"agent1": {"content": "ok", "timestamp": "2026-01-01T00:00:29Z"}},
+    )
+
+    spans.build_ask_spans(
+        provider.get_tracer("t"), [turn], "s", ("", ""), [], 1000,
+        subagent_emitter=subagents.make_emitter("s", str(tmp_path / "s.jsonl")),
+    )
+
+    by_name = {s.name: s for s in exporter.get_finished_spans()}
+    assert by_name["Agent"].end_time == by_name["sub-model"].end_time
+    assert by_name["Claude Code Turn"].end_time == by_name["Agent"].end_time
