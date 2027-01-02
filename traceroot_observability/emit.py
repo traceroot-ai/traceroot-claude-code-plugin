@@ -20,14 +20,18 @@ Design constraints:
 Ask grouping:
   A "task-notification" turn is one whose user text starts with <task-notification>.
   An "ask" = one human turn + any task-notification continuations.
+  A finish notice can also arrive mid-turn as a queued_command attachment
+  (a "side note"), which starts no turn of its own. Sometimes its only mid-turn
+  record is a queue-operation row removed as absorbed_mid_turn.
   Notifications are id-matched to their launching ask via agent-<task-id>.meta.json
   → toolUseId → ask that issued that tool_use block. Falls back to positional
   attachment when subagents_dir is unavailable or the meta file is missing.
-  Asks are emitted only when COMPLETE (launched = background sub-agents, plus
-  any whose result row is not in the transcript yet; a foreground sub-agent
-  finishes inside its turn and sends no notification):
-    - launched == 0 (no pending sub-agents → done at its Stop), OR
-    - notifs >= launched (all launched sub-agents have reported), OR
+  Asks are emitted only when COMPLETE. A launch is pending for a background
+  sub-agent or Bash command (started in, or moved to, the background), and for
+  any call that may be one but has no result row yet:
+    - nothing launched is pending (foreground work finishes inside its turn), OR
+    - every pending launch has a notice with a final status (completed, failed,
+      killed) and its tool-use id, as a message or a side note, OR
     - is_session_end (flush everything)
 """
 
@@ -167,31 +171,36 @@ def _read_settled(tpath: str, payload: dict) -> list:
 # Ask completeness check
 # ---------------------------------------------------------------------------
 
-def _count_launched(ask_turns: list) -> int:
-    """Count Task/Agent launches that may still send a <task-notification>.
+def _background_launches(ask_turns: list) -> set:
+    """Tool_use ids of Task/Agent/Bash launches that may still be running.
 
-    Only background launches are followed by one; a foreground sub-agent returns
-    its result inline, so it must not hold the ask open. A launch with no result
-    row yet is unclassified (Stop can read the transcript before the row lands),
-    so it stays pending rather than being emitted early and skipped for good.
+    Only background launches are followed by a finish notice; a foreground call
+    returns its result inline, so it must not hold the ask open. A Task/Agent or
+    run_in_background Bash call with no result row yet is unclassified (Stop can
+    read the transcript before the row lands), so it stays pending rather than
+    being emitted early and skipped for good.
     """
-    count = 0
+    ids = set()
     for turn in ask_turns:
         for msg in turn.assistant_msgs:
             content = (msg.get("message") or {}).get("content") or []
-            if isinstance(content, list):
-                for block in content:
-                    if isinstance(block, dict) and block.get("type") == "tool_use":
-                        if block.get("name") in ("Task", "Agent"):
-                            res = turn.tool_results.get(str(block.get("id") or ""))
-                            if res is None or res.get("awaits_notification"):
-                                count += 1
-    return count
-
-
-def _count_notifs(ask_turns: list) -> int:
-    """Count task-notification turns in an ask."""
-    return sum(1 for t in ask_turns if _t.is_task_notification(t))
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict) or block.get("type") != "tool_use":
+                    continue
+                tool_use_id = str(block.get("id") or "")
+                res = turn.tool_results.get(tool_use_id)
+                if block.get("name") in ("Task", "Agent"):
+                    if res is None or res.get("awaits_notification"):
+                        ids.add(tool_use_id)
+                elif block.get("name") == "Bash":
+                    if res is None:
+                        if (block.get("input") or {}).get("run_in_background"):
+                            ids.add(tool_use_id)
+                    elif res.get("background_task_id") and not res.get("is_error"):
+                        ids.add(tool_use_id)
+    return ids
 
 
 def _ask_key(ask_turns: list) -> str:
@@ -218,15 +227,14 @@ def _ask_key(ask_turns: list) -> str:
     return f"ask-{digest}"
 
 
-def _is_ask_complete(ask_turns: list, is_session_end: bool) -> bool:
+def _is_ask_complete(ask_turns: list, is_session_end: bool, finished: set) -> bool:
     """Return True if ask is complete and safe to emit."""
     if is_session_end:
         return True
-    launched = _count_launched(ask_turns)
-    if launched == 0:
-        return True  # no sub-agents → done at its Stop
-    notifs = _count_notifs(ask_turns)
-    return notifs >= launched
+    # Tradeoff: a background task that never ends (e.g. a dev server) holds its
+    # ask until SessionEnd. The trace can be lost if that send is cut off or
+    # SessionEnd never runs.
+    return _background_launches(ask_turns) <= finished
 
 
 # ---------------------------------------------------------------------------
@@ -264,6 +272,8 @@ def handle_stop(payload: dict, is_session_end: bool = False) -> None:
         turns = _t.assemble_turns(records)
         asks = _t.group_turns_into_asks(turns, subagents_dir)
         git = _resolve_git(payload, st)
+        # Across all turns: a side note can land under a later ask.
+        finished = _t.finished_tool_use_ids(turns)
 
         # Determine which asks to emit using key-based tracking (out-of-order safe)
         emitted = set(st.emitted_ask_keys)
@@ -273,10 +283,12 @@ def handle_stop(payload: dict, is_session_end: bool = False) -> None:
             key = _ask_key(ask)
             if key in emitted:
                 continue
-            if _is_ask_complete(ask, is_session_end):
+            if _is_ask_complete(ask, is_session_end, finished):
                 to_emit.append(ask)
                 newly_emitted_keys.append(key)
 
+        # Existing limitation: keys are saved as sent before the send happens,
+        # so a failed send is not retried.
         st.emitted_ask_keys = sorted(emitted | set(newly_emitted_keys))
         _state.save_state(session_id, st)
 

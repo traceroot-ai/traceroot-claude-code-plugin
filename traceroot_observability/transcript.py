@@ -24,7 +24,8 @@ from .tokens import _text
 class Turn:
     user_msg: dict
     assistant_msgs: list = field(default_factory=list)
-    tool_results: dict = field(default_factory=dict)  # tool_use_id -> {"content":..., "timestamp":..., "is_error": bool, "awaits_notification": bool (Task/Agent only)}
+    tool_results: dict = field(default_factory=dict)  # tool_use_id -> {"content":..., "timestamp":..., "is_error": bool, "awaits_notification": bool (Task/Agent only), "background_task_id": str | None (Bash only)}
+    side_notes: list = field(default_factory=list)  # notification texts delivered mid-turn
 
 
 def read_all_records(path: str) -> list[dict]:
@@ -126,6 +127,7 @@ def assemble_turns(records: list[dict]) -> list[Turn]:
             for x in _content(m):
                 if isinstance(x, dict) and x.get("type") == "tool_result":
                     tid = str(x.get("tool_use_id", ""))
+                    tur = m.get("toolUseResult")
                     cur.tool_results[tid] = {
                         "content": x.get("content"),
                         "timestamp": m.get("timestamp"),
@@ -133,7 +135,25 @@ def assemble_turns(records: list[dict]) -> list[Turn]:
                         # failed (failed Bash, missing file, etc.). Surfaced as span status.
                         "is_error": bool(x.get("is_error")),
                         "awaits_notification": _awaits_notification(m, x),
+                        # Set for Bash started in, or moved to, the background.
+                        "background_task_id": tur.get("backgroundTaskId") if isinstance(tur, dict) else None,
                     }
+            continue
+
+        # A notice taken mid-turn can have a queue row and no attachment row. Only
+        # this removal counts: an enqueued notice has not reached Claude yet.
+        if m.get("type") == "queue-operation":
+            if (cur is not None and m.get("operation") == "remove"
+                    and m.get("reason") == "absorbed_mid_turn"):
+                cur.side_notes.append(str(m.get("content") or ""))
+            continue
+
+        # A notice that arrives mid-turn is an attachment row, not a user row.
+        att = m.get("attachment") if m.get("type") == "attachment" else None
+        if isinstance(att, dict):
+            if (cur is not None and att.get("type") == "queued_command"
+                    and att.get("commandMode") == "task-notification"):
+                cur.side_notes.append(str(att.get("prompt") or ""))
             continue
 
         role = _role(m)
@@ -171,6 +191,23 @@ def is_task_notification(turn: Turn) -> bool:
     return _user_text(turn).strip().startswith("<task-notification>")
 
 
+def _finished_tool_use_id(text: str) -> str | None:
+    """Return the launching tool_use id if text is a final <task-notification>.
+    Progress pings carry no final status, so they return None."""
+    if not text.strip().startswith("<task-notification>"):
+        return None
+    status = re.search(r"<status>(completed|failed|killed)</status>", text)
+    tool_use_id = re.search(r"<tool-use-id>([^<]+)</tool-use-id>", text)
+    return tool_use_id.group(1).strip() if status and tool_use_id else None
+
+
+def finished_tool_use_ids(turns: list) -> set:
+    """Tool_use ids of every background launch reported finished in these turns."""
+    ids = {_finished_tool_use_id(text)
+           for t in turns for text in (_user_text(t), *t.side_notes)}
+    return ids - {None}
+
+
 def _notif_task_id(turn: Turn) -> str | None:
     """Extract the task-id from a task-notification turn's user text, or None."""
     text = _user_text(turn)
@@ -200,6 +237,9 @@ def group_turns_into_asks(turns: list, subagents_dir: str | None = None) -> list
     that launched its sub-agent: the notification's <task-id> is resolved via
     agent-<task_id>.meta.json → toolUseId, then matched to the ask whose turns
     issued that toolUseId in a Task/Agent tool_use block.
+
+    Background Bash has no meta.json and is matched on the notification's
+    <tool-use-id> tag.
 
     Falls back to positional attachment (append to the ask that was open when the
     notification was encountered) when subagents_dir is None, the meta.json is
@@ -241,6 +281,14 @@ def group_turns_into_asks(turns: list, subagents_dir: str | None = None) -> list
                             if tid:
                                 tool_use_id_to_ask[tid] = ask
 
+    bash_id_to_ask: dict[str, list] = {
+        tid: ask
+        for ask in asks
+        for turn in ask
+        for tid, res in turn.tool_results.items()
+        if res.get("background_task_id")
+    }
+
     # --- Pass 2: attach each notification to the correct ask ---
     for notif_turn, fallback_ask in notif_queue:
         target = None
@@ -251,6 +299,11 @@ def group_turns_into_asks(turns: list, subagents_dir: str | None = None) -> list
                 tool_use_id = _meta_tool_use_id(task_id, subagents_dir)
                 if tool_use_id:
                     target = tool_use_id_to_ask.get(tool_use_id)
+
+        if target is None:
+            tag = re.search(r"<tool-use-id>([^<]+)</tool-use-id>", _user_text(notif_turn))
+            if tag:
+                target = bash_id_to_ask.get(tag.group(1).strip())
 
         if target is None:
             # Positional fallback: use the ask that was open at this position
