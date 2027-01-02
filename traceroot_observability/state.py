@@ -1,9 +1,16 @@
+import errno
 import json
 import os
-import fcntl
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
+
+try:
+    import fcntl  # POSIX
+except ImportError:  # Windows has no fcntl; lock with msvcrt instead
+    fcntl = None
+    import msvcrt
 
 STATE_ROOT = Path.home() / ".claude" / "state" / "traceroot"
 
@@ -22,15 +29,47 @@ def _dir(session_id: str) -> Path:
     return d
 
 
+# errno values msvcrt.locking sets when another handle holds the byte.
+_WIN_LOCK_BUSY = {errno.EACCES, errno.EDEADLK}
+
+
+def _lock_file(fh) -> None:
+    """Block until fh holds an exclusive lock."""
+    if fcntl is not None:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        return
+    # Lock byte 0. LK_LOCK gives up after 10 tries, so poll LK_NBLCK instead,
+    # retrying only while the lock is busy; any other error propagates.
+    while True:
+        fh.seek(0)
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        except OSError as e:
+            if e.errno not in _WIN_LOCK_BUSY:
+                raise
+        time.sleep(0.05)
+
+
+def _unlock_file(fh) -> None:
+    if fcntl is not None:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    else:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 @contextmanager
 def session_lock(session_id: str):
     lock = _dir(session_id) / ".lock"
     fh = open(lock, "a+")
     try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        yield
+        _lock_file(fh)
+        try:
+            yield
+        finally:
+            _unlock_file(fh)
     finally:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         fh.close()
 
 
